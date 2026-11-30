@@ -117,6 +117,13 @@ func (s *Session) loginFudanUIS(loginURL, username, password string) (string, er
 	}
 	lck := resp.Request.URL.Query().Get("lck")
 	if lck == "" {
+		// The /ac/#/index route has its own query. Keep it escaped until ParseQuery.
+		_, rawQuery, _ := strings.Cut(resp.Request.URL.EscapedFragment(), "?")
+		if params, err := url.ParseQuery(rawQuery); err == nil {
+			lck = params.Get("lck")
+		}
+	}
+	if lck == "" {
 		return "", fmt.Errorf("UIS 登录缺少认证上下文 lck")
 	}
 	// API requests must not redirect credentials to another endpoint.

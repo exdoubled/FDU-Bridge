@@ -31,13 +31,17 @@ func TestFudanUISAuthentication(t *testing.T) {
 	}
 	der, _ := x509.MarshalPKIXPublicKey(&key.PublicKey)
 	const secret = "JBSWY3DPEHPK3PXP"
+	const contextKey = "context+key"
 	const callback = "https://vpn.example.com/passport/v1/auth/httpsOauth2?code=oauth-code&state=null"
 	for _, tc := range []struct {
 		name, passwordReply, otpReply, secret, callback, wantError string
+		loginRedirect                                              string
 		otpCalls, engineCalls                                      int
 		header                                                     bool
 	}{
 		{name: "totp", otpCalls: 1, engineCalls: 1},
+		{name: "fragment-lck", loginRedirect: "/ac/#/index?lck=context%2Bkey&entityId=vpn", otpCalls: 1, engineCalls: 1},
+		{name: "query-lck-first", loginRedirect: "/ac/?lck=context%2Bkey#/index?lck=other", otpCalls: 1, engineCalls: 1},
 		{name: "header-callback", otpCalls: 1, engineCalls: 1, header: true},
 		{name: "no-second-factor", passwordReply: `{"code":200,"loginToken":"login-token"}`, wantError: "未要求二次验证"},
 		{name: "password-rejected", passwordReply: `{"code":401,"message":"private-password"}`, wantError: "账号密码认证失败"},
@@ -62,13 +66,17 @@ func TestFudanUISAuthentication(t *testing.T) {
 				switch r.URL.Path {
 				case "/oauth/authorize":
 					http.SetCookie(w, &http.Cookie{Name: "uis-context", Value: "session", Path: "/", Secure: true})
-					http.Redirect(w, r, fudanUISOrigin+"/ac/?lck=context-key", http.StatusFound)
+					redirect := tc.loginRedirect
+					if redirect == "" {
+						redirect = "/ac/?lck=" + url.QueryEscape(contextKey)
+					}
+					http.Redirect(w, r, fudanUISOrigin+redirect, http.StatusFound)
 				case "/ac/":
 					fmt.Fprint(w, "UIS login")
 				case "/idp/authn/queryAuthMethods":
 					var p map[string]string
 					_ = json.NewDecoder(r.Body).Decode(&p)
-					if p["lck"] != "context-key" || p["entityId"] != "vpn-client" {
+					if p["lck"] != contextKey || p["entityId"] != "vpn-client" {
 						t.Error("missing OAuth context")
 					}
 					fmt.Fprint(w, `{"code":"200","requestType":"chain_type","data":[{"moduleCode":"userAndPwd","authChainCode":"password-chain"}]}`)
@@ -87,7 +95,7 @@ func TestFudanUISAuthentication(t *testing.T) {
 					if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
 						t.Fatal(err)
 					}
-					if p.LCK != "context-key" || p.Entity != "vpn-client" || p.Type != "chain_type" {
+					if p.LCK != contextKey || p.Entity != "vpn-client" || p.Type != "chain_type" {
 						t.Error("lost auth context")
 					}
 					if p.Module == "userAndPwd" {
