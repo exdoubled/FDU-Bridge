@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -46,7 +47,32 @@ func (d memoryTUN) Write(b []byte) (int, error) {
 func (d memoryTUN) Close() error                               { return nil }
 func (d memoryTUN) CreateVectorisedWriter() N.VectorisedWriter { return nil }
 
+// Wintun lends the receiver a raw IP packet for the duration of the callback.
+type memoryWinTUN struct{ memoryTUN }
+
+func (d memoryWinTUN) Read([]byte) (int, error) { return 0, os.ErrInvalid }
+func (d memoryWinTUN) ReadFunc(handle func([]byte)) error {
+	p := d.client.ReadContext(d.ctx)
+	if p == nil {
+		return io.EOF
+	}
+	defer p.DecRef()
+	v := p.ToView()
+	defer v.Release()
+	handle(v.AsSlice())
+	return nil
+}
+
 func TestTUNPacketsReachSharedRouterAndDNS(t *testing.T) {
+	t.Run("stream", func(t *testing.T) {
+		testTUNPackets(t, func(d memoryTUN) tun.Tun { return d })
+	})
+	t.Run("wintun", func(t *testing.T) {
+		testTUNPackets(t, func(d memoryTUN) tun.Tun { return memoryWinTUN{d} })
+	})
+}
+
+func testTUNPackets(t *testing.T, device func(memoryTUN) tun.Tun) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	client := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol}})
@@ -79,7 +105,7 @@ func TestTUNPacketsReachSharedRouterAndDNS(t *testing.T) {
 		}()
 		return left, nil
 	}}
-	server, err := startStack(ctx, memoryTUN{ctx, link}, h)
+	server, err := startStack(ctx, device(memoryTUN{ctx, link}), h)
 	if err != nil {
 		t.Fatal(err)
 	}

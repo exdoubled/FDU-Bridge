@@ -71,28 +71,23 @@ func startStack(ctx context.Context, device tun.Tun, h *handler) (*stack.Stack, 
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpForwarder.HandlePacket)
 	go func() {
 		defer ep.Close()
-		packet := make([]byte, 65535+tun.PacketOffset)
-		for {
-			n, err := device.Read(packet)
-			if err != nil {
-				if h.failed != nil {
-					h.failed(err)
-				}
+		err := readPackets(device, func(data []byte) {
+			if len(data) == 0 {
 				return
 			}
-			if n <= tun.PacketOffset {
-				continue
-			}
-			data := packet[tun.PacketOffset:n]
 			protocol := ipv4.ProtocolNumber
 			if data[0]>>4 == 6 {
 				protocol = ipv6.ProtocolNumber
 			} else if data[0]>>4 != 4 {
-				continue
+				return
 			}
-			p := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(append([]byte(nil), data...))})
+			// MakeWithData copies the packet before the device reuses its memory.
+			p := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(data)})
 			ep.InjectInbound(protocol, p)
 			p.DecRef()
+		})
+		if h.failed != nil {
+			h.failed(err)
 		}
 	}()
 	go func() {
@@ -114,6 +109,28 @@ func startStack(ctx context.Context, device tun.Tun, h *handler) (*stack.Stack, 
 		}
 	}()
 	return s, nil
+}
+
+func readPackets(device tun.Tun, handle func([]byte)) error {
+	// Wintun's Read returns os.ErrInvalid. ReadFunc holds the receive ring
+	// open until the callback returns, even when Close runs concurrently.
+	if win, ok := device.(interface{ ReadFunc(func([]byte)) error }); ok {
+		for {
+			if err := win.ReadFunc(handle); err != nil {
+				return err
+			}
+		}
+	}
+	packet := make([]byte, 65535+tun.PacketOffset)
+	for {
+		n, err := device.Read(packet)
+		if err != nil {
+			return err
+		}
+		if n > tun.PacketOffset {
+			handle(packet[tun.PacketOffset:n])
+		}
+	}
 }
 
 type packetConn struct {
