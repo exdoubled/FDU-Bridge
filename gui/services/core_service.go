@@ -12,13 +12,21 @@ import (
 )
 
 // CoreService connects, disconnects and answers login challenges for the owned core.
-type CoreService struct{ b *Backend }
+type CoreService struct {
+	b              *Backend
+	TUNRestartMode string // set only on a user-approved Windows relaunch
+}
 
-func NewCoreService(b *Backend) *CoreService { return &CoreService{b} }
+func NewCoreService(b *Backend) *CoreService { return &CoreService{b: b} }
 
 // ServiceStartup loads settings and runs auto-connect before the page first asks for them.
 func (s *CoreService) ServiceStartup(context.Context, application.ServiceOptions) error {
-	s.b.Start(true)
+	if s.TUNRestartMode != "" {
+		if _, err := NewClashService(s.b).SaveUsage("proxy", s.TUNRestartMode, true); err != nil {
+			return err
+		}
+	}
+	s.b.Start(s.TUNRestartMode == "")
 	return nil
 }
 

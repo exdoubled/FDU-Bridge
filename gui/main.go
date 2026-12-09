@@ -49,6 +49,11 @@ func main() {
 		os.Exit(1)
 	}
 	defer startup.Close()
+	tunMode, err := tunRestartMode(os.Args[1:])
+	if err != nil {
+		startup.Fail(err)
+		os.Exit(1)
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		startup.Fail(err)
@@ -65,6 +70,8 @@ func main() {
 		os.Exit(1)
 	}
 	clash := services.NewClashService(backend)
+	core := services.NewCoreService(backend)
+	core.TUNRestartMode = tunMode
 	var window *application.WebviewWindow
 	var t *tray
 	var quitting atomic.Bool
@@ -85,7 +92,7 @@ func main() {
 		Name:         "FDU Connect",
 		Description:  "复旦大学 VPN 与分流管理",
 		Services: []application.Service{
-			application.NewService(services.NewCoreService(backend)),
+			application.NewService(core),
 			application.NewService(clash),
 			application.NewService(services.NewRulesService(backend)),
 			application.NewService(services.NewSettingsService(backend)),
@@ -125,6 +132,14 @@ func main() {
 		app.Event.OnApplicationEvent(events.Mac.ApplicationShouldHandleReopen, func(*application.ApplicationEvent) { showWindow(window) })
 	}
 	backend.App = app
+	backend.RestartForTUN = func(mode string) error {
+		if err := requestTUNRestart(exe, mode); err != nil {
+			return err
+		}
+		quitting.Store(true)
+		go app.Quit() // Shutdown takes the lock held by SaveUsage.
+		return nil
+	}
 	// Match the page background so the window never flashes the wrong colour while loading.
 	background := application.NewRGB(244, 245, 247)
 	if theme := services.NewAppService(backend).Config().Theme; theme == "dark" || (theme == "system" && app.Env.IsDarkMode()) {

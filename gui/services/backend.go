@@ -71,6 +71,9 @@ type Backend struct {
 	OnState    func(CoreStatus)               // tray hook
 	Quit       func(force bool) (bool, error) // set by main; stops the core then exits
 
+	RestartForTUN func(routingMode string) error
+	admin         bool // process token, fixed for this GUI's lifetime
+
 	conf       *appconf.Store
 	runtime    *core.Runtime
 	workspace  *settings.Workspace
@@ -126,13 +129,24 @@ func NewBackend(dir, executable string) (*Backend, error) {
 		runtime.Core = alternative
 	}
 	b := &Backend{Dir: dir, exeDir: exeDir, executable: executable, conf: appconf.New(dir, executable), runtime: runtime, workspace: workspace,
-		conn: &clash.Connection{Dir: dir}, state: "idle"}
-	b.config = b.conf.Load()
+		conn: &clash.Connection{Dir: dir}, state: "idle", admin: sysproc.IsAdmin()}
+	b.config = b.sessionConfig(b.conf.Load())
 	b.loadCampusSession()
 	b.runtime.OnLog = b.appendLog
 	b.runtime.OnState = b.onCoreState
 	b.runtime.OnChallenge = b.onChallenge
 	return b, nil
+}
+
+func (b *Backend) sessionConfig(c appconf.Config) appconf.Config {
+	if c.StandaloneTUN && !b.admin {
+		c.StandaloneTUN = false
+		if c.Integration.Mode == "proxy" {
+			// A previous consent to capture system traffic doesn't cover a proxy-only session.
+			c.CampusConsent = false
+		}
+	}
+	return c
 }
 
 func (b *Backend) emit(name string, data any) {
@@ -366,7 +380,7 @@ func (b *Backend) Status() CoreStatus {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	status := CoreStatus{State: b.state, Running: running, Connected: connected && b.enabled, External: b.external,
-		Stopping: b.stopping, Tool: tool, Admin: sysproc.IsAdmin(), Starting: b.starting,
+		Stopping: b.stopping, Tool: tool, Admin: b.admin, Starting: b.starting,
 		Enabled: b.enabled, Coverage: b.coverage, Problem: b.problem, AuthRequired: b.authRequired}
 	if !b.connectedAt.IsZero() {
 		status.ConnectedAt = b.connectedAt.UnixMilli()

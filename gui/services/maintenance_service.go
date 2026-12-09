@@ -160,7 +160,7 @@ func (s *MaintenanceService) Migrate() (settings.View, error) {
 		return settings.View{}, err
 	}
 	s.b.mu.Lock()
-	s.b.config = prefs
+	s.b.config = s.b.sessionConfig(prefs)
 	s.b.workspace = workspace
 	s.b.plan = nil
 	s.b.mu.Unlock()

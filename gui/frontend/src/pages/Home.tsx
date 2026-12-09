@@ -135,7 +135,7 @@ export function Home() {
                     options={[{ value: "rule", label: "规则" }, { value: "global", label: "全局" }]} /></div>
                 </div>
                 <label className="usage-setting usage-toggle">
-                  <span className="usage-label">TUN<Hint text="用系统级虚拟网卡接管 TCP/UDP，需要管理员或 root 权限；使用前先关闭其他 VPN 的 TUN。" /></span>
+                  <span className="usage-label">TUN<Hint text="用虚拟网卡接管系统 TCP/UDP。Windows 普通窗口开启时会请求管理员授权并重新打开；macOS 和 Linux 需要 root 权限。" /></span>
                   <Switch checked={tun} disabled={locked} onChange={(value) => saveUsage("proxy", routeMode, value)} label="FDU TUN" />
                 </label>
               </>}
@@ -168,7 +168,6 @@ export function Home() {
           {standalone && <div className="connection-help">
             <div>{routeMode === "global" ? "所有接入流量走校园隧道，学校未授权的目标可能无法访问；局域网与回环目标仍走本机网络。" : "校园规则走 FDU，其余流量直连。"}</div>
             <div className="muted">{tun ? "TUN 接管系统 TCP/UDP 流量；请先关闭其他 VPN 的 TUN。" : "将应用代理设为下方地址即可使用。"}</div>
-            {tun && !status.admin && <div className="note warning-text">开启 TUN 需要以管理员或 root 身份运行。</div>}
           </div>}
           </section>
 

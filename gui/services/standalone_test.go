@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 func TestUsageSwitchRemembersClashAndRejectsActiveChanges(t *testing.T) {
 	b := startupBackend(t)
+	b.admin = true
 	b.conn.API = forbiddenAPI{t}
 	b.config.Integration.Secret = "test-secret"
 	original := b.config.Integration
@@ -42,6 +44,7 @@ func TestUsageSwitchRemembersClashAndRejectsActiveChanges(t *testing.T) {
 
 func TestStandaloneSharesRulesAcrossAllCombinations(t *testing.T) {
 	b := startupBackend(t)
+	b.admin = true
 	b.conn.API = forbiddenAPI{t}
 	source := filepath.Join(b.Dir, "example.toml")
 	if err := os.WriteFile(source, []byte("protocol='atrust'\nserver_address='vpn.invalid'\nserver_port=443\nsocks_bind='127.0.0.1:1080'\nhttp_bind='127.0.0.1:1081'\n[routing]\ndomains=['campus.invalid']\n"), 0600); err != nil {
@@ -69,5 +72,43 @@ func TestStandaloneSharesRulesAcrossAllCombinations(t *testing.T) {
 				t.Fatal("lost shared rules", err)
 			}
 		}
+	}
+}
+
+func TestTUNSwitchRequiresElevationBeforeSaving(t *testing.T) {
+	b := startupBackend(t)
+	b.admin = false
+	s := NewClashService(b)
+	original, err := s.SaveUsage("proxy", "global", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, outcome := range []error{errors.New("授权取消"), nil} {
+		requested := ""
+		b.RestartForTUN = func(mode string) error {
+			requested = mode
+			return outcome
+		}
+		_, err := s.SaveUsage("proxy", "global", true)
+		if !errors.Is(err, outcome) || requested != "global" {
+			t.Fatalf("elevation request: mode=%q, err=%v", requested, err)
+		}
+		if b.config != original || b.conf.Load().StandaloneTUN {
+			t.Fatal("the unelevated GUI saved the TUN setting")
+		}
+	}
+	b.admin = true
+	b.RestartForTUN = func(string) error { t.Fatal("admin prompted for elevation"); return nil }
+	if _, err := s.SaveUsage("proxy", "global", true); err != nil || !b.conf.Load().StandaloneTUN {
+		t.Fatal("elevated GUI failed to enable TUN", err)
+	}
+	b.admin = false
+	saved := b.conf.Load()
+	saved.CampusConsent = true
+	if c := b.sessionConfig(saved); c.StandaloneTUN || c.CampusConsent {
+		t.Fatal("unelevated session reused a saved TUN setting or consent")
+	}
+	if _, err := s.SaveUsage("proxy", "global", false); err != nil || b.conf.Load().StandaloneTUN {
+		t.Fatal("failed to turn off TUN without elevation", err)
 	}
 }

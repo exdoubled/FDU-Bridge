@@ -56,6 +56,16 @@ func (s *ClashService) SaveUsage(mode, routingMode string, tun bool) (appconf.Co
 			return appconf.Config{}, errors.New("上次 Clash 接入尚未恢复，请先启用后停用")
 		}
 	}
+	if tun && !s.b.admin {
+		if mode == "proxy" {
+			if s.b.RestartForTUN == nil {
+				return appconf.Config{}, errors.New("开启 TUN 需要管理员或 root 权限")
+			}
+			err := s.b.RestartForTUN(routingMode)
+			return NewAppService(s.b).Config(), err
+		}
+		tun = false
+	}
 	err := s.b.saveConfig(func(c *appconf.Config) {
 		if mode == "proxy" && c.Integration.Mode != "proxy" {
 			c.ClashIntegration = c.Integration
