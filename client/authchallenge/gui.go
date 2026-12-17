@@ -30,11 +30,18 @@ type guiHandler struct {
 	responses  chan guiResponse
 	relogin    chan struct{}
 	stop       chan struct{}
+	stopOnce   sync.Once
 	requestMu  sync.Mutex
 	writeMu    sync.Mutex
 	sequence   int
 	responseMu sync.Mutex
 	pending    int
+}
+
+func (h *guiHandler) triggerStop() {
+	h.stopOnce.Do(func() {
+		close(h.stop)
+	})
 }
 
 var guiOnce sync.Once
@@ -43,7 +50,7 @@ var defaultGUI *guiHandler
 func newGUIHandler(input io.Reader, output io.Writer) *guiHandler {
 	h := &guiHandler{output: output, responses: make(chan guiResponse, 1), relogin: make(chan struct{}, 1), stop: make(chan struct{})}
 	go func() {
-		defer close(h.stop)
+		defer h.triggerStop()
 		scanner := bufio.NewScanner(input)
 		scanner.Buffer(make([]byte, 4096), 1024*1024)
 		for scanner.Scan() {
@@ -78,7 +85,10 @@ func guiSession() *guiHandler {
 	if os.Getenv("FDU_CONNECT_GUI") != "1" {
 		return nil
 	}
-	guiOnce.Do(func() { defaultGUI = newGUIHandler(os.Stdin, os.Stdout) })
+	guiOnce.Do(func() {
+		defaultGUI = newGUIHandler(os.Stdin, os.Stdout)
+		startParentExitWatch(os.Getenv("FDU_CONNECT_GUI_PID"), defaultGUI.stop, defaultGUI.triggerStop)
+	})
 	return defaultGUI
 }
 
@@ -128,6 +138,9 @@ func (h *guiHandler) emit(event map[string]any) error {
 		return err
 	}
 	_, err = h.output.Write(append(append([]byte(guiPrefix), b...), '\n'))
+	if isBrokenPipeError(err) {
+		h.triggerStop()
+	}
 	return err
 }
 func (h *guiHandler) ask(kind string, event map[string]any) (guiResponse, error) {
