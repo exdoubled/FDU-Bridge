@@ -6,16 +6,20 @@ import (
 	"context"
 	"crypto"
 	"crypto/tls"
+	"errors"
 	"net"
 	"os"
 	"os/signal"
 	"runtime"
 	"strconv"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/containers/winquit/pkg/winquit"
 	"github.com/mythologyli/zju-connect/client"
 	atrustclient "github.com/mythologyli/zju-connect/client/atrust"
+	"github.com/mythologyli/zju-connect/client/atrust/auth"
 	"github.com/mythologyli/zju-connect/client/authchallenge"
 	easyconnectclient "github.com/mythologyli/zju-connect/client/easyconnect"
 	"github.com/mythologyli/zju-connect/configs"
@@ -59,6 +63,24 @@ func main() {
 			log.Printf("FDU routing stopped: %v", err)
 			os.Exit(1)
 		}
+		return
+	}
+	lifecycleCtx, stopShutdown := startShutdownContext(context.Background(), guiStop)
+	defer stopShutdown()
+	runTerminalHooks := func() {
+		log.Println("Shutdown ZJU-Connect ......")
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer shutdownCancel()
+		if errs := hook_func.ExecTerminalFunc(shutdownCtx); errs != nil {
+			for _, err := range errs {
+				log.Printf("Shutdown ZJU-Connect failed: %s", err)
+			}
+		} else {
+			log.Println("Shutdown ZJU-Connect success, Bye~")
+		}
+	}
+	if lifecycleCtx.Err() != nil {
+		runTerminalHooks()
 		return
 	}
 	underlayDialer, underlayErr := underlay.New(underlay.Options{
@@ -173,12 +195,22 @@ func main() {
 		})
 
 		log.Printf("VPN protocol: %s", conf.Protocol)
-		clientData, err = vpnClient.(*atrustclient.Client).Setup(setupOptions)
+		if setupOptions.ForceLogin {
+			authchallenge.GUIState("authentication")
+		}
+		clientData, err = vpnClient.(*atrustclient.Client).SetupContext(lifecycleCtx, setupOptions)
+		if errors.Is(err, auth.ErrSessionInvalid) {
+			authchallenge.GUIState("auth-required")
+		}
 		if err != nil {
 			vpnClient.(*atrustclient.Client).Close()
 			_ = underlayDialer.Close()
 			if tlsKeyLogWriter != nil {
 				_ = tlsKeyLogWriter.Close()
+			}
+			if lifecycleCtx.Err() != nil {
+				runTerminalHooks()
+				return
 			}
 			log.Fatalf("VPN client setup error: %s", err)
 		}
@@ -396,7 +428,7 @@ func main() {
 		if conf.KeepAliveURL == "" && !useRemoteDNS {
 			log.Println("Keep alive is disabled because remote DNS is disabled, and no KeepAliveURL is provided")
 		} else {
-			keepAliveCtx, keepAliveCancel := context.WithCancel(context.Background())
+			keepAliveCtx, keepAliveCancel := context.WithCancel(lifecycleCtx)
 			hook_func.RegisterTerminalFunc("CloseKeepAlive", func(ctx context.Context) error {
 				keepAliveCancel()
 				return nil
@@ -405,26 +437,51 @@ func main() {
 		}
 	}
 
-	authchallenge.GUIState("connected")
+	if lifecycleCtx.Err() == nil {
+		authchallenge.GUIState("connected")
+		<-lifecycleCtx.Done()
+	}
+	runTerminalHooks()
+}
+
+func startShutdownContext(parent context.Context, guiStop <-chan struct{}) (context.Context, func()) {
+	done := make(chan os.Signal, 1)
 	if runtime.GOOS == "windows" {
-		done := make(chan os.Signal, 1)
 		signal.Notify(done, syscall.SIGINT)
 		winquit.SimulateSigTermOnQuit(done)
-		select {
-		case <-done:
-		case <-guiStop:
-		}
 	} else {
-		quit := make(chan os.Signal, 1)
-		signal.Notify(quit, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-		<-quit
+		signal.Notify(done, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	}
-	log.Println("Shutdown ZJU-Connect ......")
-	if errs := hook_func.ExecTerminalFunc(context.Background()); errs != nil {
-		for _, err := range errs {
-			log.Printf("Shutdown ZJU-Connect failed: %s", err)
+	return watchShutdownSignals(parent, done, guiStop, func() { signal.Stop(done) })
+}
+
+func watchShutdownSignals(parent context.Context, sigCh <-chan os.Signal, guiStop <-chan struct{}, stopSignals func()) (context.Context, func()) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	var stopOnce sync.Once
+	releaseSignals := func() {
+		stopOnce.Do(func() {
+			if stopSignals != nil {
+				stopSignals()
+			}
+		})
+	}
+	go func() {
+		defer releaseSignals()
+		select {
+		case <-sigCh:
+			releaseSignals()
+			cancel()
+		case <-guiStop:
+			releaseSignals()
+			cancel()
+		case <-ctx.Done():
 		}
-	} else {
-		log.Println("Shutdown ZJU-Connect success, Bye~")
+	}()
+	return ctx, func() {
+		releaseSignals()
+		cancel()
 	}
 }

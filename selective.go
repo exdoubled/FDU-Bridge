@@ -8,15 +8,11 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/signal"
-	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
-	"github.com/containers/winquit/pkg/winquit"
 	"github.com/mythologyli/zju-connect/client"
 	atrustclient "github.com/mythologyli/zju-connect/client/atrust"
 	"github.com/mythologyli/zju-connect/client/atrust/auth"
@@ -52,16 +48,13 @@ func runSelective(c configs.Config) error {
 	}
 	defer u.Close()
 	router.SetControl(u.DialContext, []string{net.JoinHostPort(c.ServerAddress, strconv.Itoa(c.ServerPort)), net.JoinHostPort(c.LoginDomain, "443")}, []string{c.SocksBind, c.HTTPBind})
-	done := make(chan os.Signal, 1)
-	if runtime.GOOS == "windows" {
-		signal.Notify(done, syscall.SIGINT)
-		winquit.SimulateSigTermOnQuit(done)
-	} else {
-		signal.Notify(done, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	}
-	defer signal.Stop(done)
-	ctx, cancel := context.WithCancel(context.Background())
+	shutdownCtx, stopShutdown := startShutdownContext(context.Background(), authchallenge.GUIStop())
+	defer stopShutdown()
+	ctx, cancel := context.WithCancel(shutdownCtx)
 	defer cancel()
+	if ctx.Err() != nil {
+		return nil
+	}
 	tunFailure := make(chan error, 1)
 	if c.TUNMode {
 		// Select a physical interface before installing default TUN routes.
@@ -85,15 +78,6 @@ func runSelective(c configs.Config) error {
 	}
 	stopTraffic := startSelectiveTraffic(ctx, router)
 	defer stopTraffic()
-	go func() {
-		select {
-		case <-done:
-			cancel()
-		case <-authchallenge.GUIStop():
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
 	if c.Routing.RulesFile != "" {
 		watcher, err := routing.WatchRulesFile(ctx, c.Routing.RulesFile, router)
 		if err != nil {

@@ -111,6 +111,10 @@ func (c *Client) getIP(parent context.Context) error {
 	defer func(conn *tls.Conn) {
 		_ = conn.Close()
 	}(conn)
+	stopClose := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+	defer stopClose()
 
 	sid, err := c.sessionSID()
 	if err != nil {
@@ -122,16 +126,26 @@ func (c *Client) getIP(parent context.Context) error {
 	}
 	msg := wrapAuthReqData(authPayload, 1)
 	if _, err := conn.Write(msg); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return err
 	}
 
 	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return err
 	}
 	ip, err := readIPTunnelResponses(conn)
 	if err != nil {
 		if errors.Is(err, auth.ErrSessionInvalid) {
 			c.reportInvalidSession(err)
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		return err
 	}

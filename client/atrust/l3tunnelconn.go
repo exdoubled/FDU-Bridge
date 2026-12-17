@@ -220,14 +220,25 @@ func newL3TunnelConn(ctx context.Context, dialTLS func(context.Context, string, 
 }
 
 func (c *l3TunnelConn) withContextDeadline(ctx context.Context, operation func() error) error {
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		return operation()
-	}
-	if err := c.tlsConn.SetDeadline(deadline); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
+	deadline, hasDeadline := ctx.Deadline()
+	if hasDeadline {
+		if err := c.tlsConn.SetDeadline(deadline); err != nil {
+			return err
+		}
+	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = c.tlsConn.SetDeadline(time.Now())
+	})
 	operationErr := operation()
+	if !stopCancel() || ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if !hasDeadline {
+		return operationErr
+	}
 	clearErr := c.tlsConn.SetDeadline(time.Time{})
 	if operationErr != nil {
 		return operationErr

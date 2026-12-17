@@ -694,3 +694,52 @@ func TestTCPTunnelWriteEncodesUpstreamFrame(t *testing.T) {
 		t.Fatalf("upstream frame = % X, want % X", got, want)
 	}
 }
+
+func TestWithContextDeadlineCancelsBlockedOperation(t *testing.T) {
+	for _, withTimeout := range []bool{false, true} {
+		name := "without-deadline"
+		if withTimeout {
+			name = "with-long-deadline"
+		}
+		t.Run(name, func(t *testing.T) {
+			clientConn, serverConn := net.Pipe()
+			defer clientConn.Close()
+			defer serverConn.Close()
+
+			conn := &l3TunnelConn{
+				tlsConn: tls.Client(clientConn, &tls.Config{InsecureSkipVerify: true}),
+			}
+			var ctx context.Context
+			var cancel context.CancelFunc
+			if withTimeout {
+				ctx, cancel = context.WithTimeout(context.Background(), time.Minute)
+			} else {
+				ctx, cancel = context.WithCancel(context.Background())
+			}
+			defer cancel()
+
+			started := make(chan struct{})
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- conn.withContextDeadline(ctx, func() error {
+					close(started)
+					_, err := conn.tlsConn.Read(make([]byte, 1))
+					return err
+				})
+			}()
+
+			<-started
+			time.Sleep(20 * time.Millisecond)
+			cancel()
+
+			select {
+			case err := <-errCh:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("withContextDeadline error = %v, want context.Canceled", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("withContextDeadline did not abort blocked operation on context cancellation")
+			}
+		})
+	}
+}
