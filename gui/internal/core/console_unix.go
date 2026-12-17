@@ -1,7 +1,12 @@
-//go:build !windows
+//go:build !windows && !linux
 
 package core
 
-import "os/exec"
+import (
+	"os/exec"
+	"syscall"
+)
 
-func hideConsole(*exec.Cmd) {}
+func hideConsole(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+}

@@ -212,6 +212,7 @@ func (r *Runtime) start(config string, values map[string]any, action string, fre
 		stderr.Close()
 		r.mu.Lock()
 		r.connected = false
+		r.stdin = nil
 		close(done)
 		r.mu.Unlock()
 		if action == "" {
@@ -258,11 +259,17 @@ func (r *Runtime) launch(config string, values map[string]any, action string, fr
 	hideConsole(cmd)
 	for _, entry := range os.Environ() {
 		upper := strings.ToUpper(entry)
-		if !strings.HasPrefix(upper, "ZJU_CONNECT_") && !strings.HasPrefix(upper, "FDU_CONNECT_GUI=") && !strings.HasPrefix(upper, "FDU_CONNECT_GUI_RELOGIN=") {
+		if !strings.HasPrefix(upper, "ZJU_CONNECT_") &&
+			!strings.HasPrefix(upper, "FDU_CONNECT_GUI=") &&
+			!strings.HasPrefix(upper, "FDU_CONNECT_GUI_PID=") &&
+			!strings.HasPrefix(upper, "FDU_CONNECT_GUI_RELOGIN=") {
 			cmd.Env = append(cmd.Env, entry)
 		}
 	}
-	cmd.Env = append(append(cmd.Env, "FDU_CONNECT_GUI=1"), r.Env...)
+	cmd.Env = append(append(cmd.Env,
+		"FDU_CONNECT_GUI=1",
+		fmt.Sprintf("FDU_CONNECT_GUI_PID=%d", os.Getpid()),
+	), r.Env...)
 	if fresh {
 		cmd.Env = append(cmd.Env, "FDU_CONNECT_GUI_RELOGIN=1")
 	}
@@ -364,7 +371,7 @@ func (r *Runtime) Respond(response map[string]any) error {
 	r.mu.Lock()
 	stdin, running := r.stdin, r.runningLocked()
 	r.mu.Unlock()
-	if !running {
+	if !running || stdin == nil {
 		return ErrNotRunning
 	}
 	b, err := json.Marshal(response)
@@ -375,35 +382,97 @@ func (r *Runtime) Respond(response map[string]any) error {
 	return err
 }
 
+func (r *Runtime) closeStdin() {
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	r.mu.Lock()
+	stdin := r.stdin
+	r.stdin = nil
+	r.mu.Unlock()
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+}
+
 // Stop asks the child to exit and reports whether it did within timeout.
 func (r *Runtime) Stop(timeout time.Duration) (bool, error) {
 	r.mu.Lock()
-	done, running := r.done, r.runningLocked()
+	cmd, done, running := r.cmd, r.done, r.runningLocked()
 	r.mu.Unlock()
 	if !running {
 		return true, nil
 	}
-	if err := r.Respond(map[string]any{"operation": "stop"}); err != nil {
-		if errors.Is(err, ErrNotRunning) || !r.Running() {
+	if timeout < 0 {
+		timeout = 0
+	}
+	respondErr := r.Respond(map[string]any{"operation": "stop"})
+	r.closeStdin()
+	if respondErr != nil {
+		if errors.Is(respondErr, ErrNotRunning) || !r.Running() {
 			return true, nil
 		}
-		return false, err
+		if !supportsGracefulSignal || cmd == nil || cmd.Process == nil {
+			return false, respondErr
+		}
+		if sigErr := terminateProcess(cmd.Process); sigErr != nil {
+			if !r.Running() {
+				return true, nil
+			}
+			return false, errors.Join(respondErr, sigErr)
+		}
+		return waitDone(done, timeout), nil
 	}
-	select {
-	case <-done:
+	if !supportsGracefulSignal || cmd == nil || cmd.Process == nil || timeout == 0 {
+		return waitDone(done, timeout), nil
+	}
+	grace := min(timeout/2, 2*time.Second)
+	if waitDone(done, grace) {
 		return true, nil
-	case <-time.After(timeout):
-		return false, nil
 	}
+	_ = terminateProcess(cmd.Process)
+	return waitDone(done, timeout-grace), nil
 }
 
 func (r *Runtime) Kill() error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if !r.runningLocked() {
+		r.mu.Unlock()
 		return nil
 	}
-	return r.cmd.Process.Kill()
+	proc := r.cmd.Process
+	done := r.done
+	r.mu.Unlock()
+	r.closeStdin()
+	if err := killProcess(proc); err != nil {
+		if !r.Running() {
+			return nil
+		}
+		return err
+	}
+	waitDone(done, 3*time.Second)
+	return nil
+}
+
+func waitDone(done <-chan struct{}, timeout time.Duration) bool {
+	if done == nil {
+		return true
+	}
+	if timeout <= 0 {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // Wait blocks until the current child exits.
