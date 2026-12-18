@@ -43,7 +43,6 @@ type Runtime struct {
 	OnChallenge func(challenge map[string]any)
 
 	mu           sync.Mutex
-	writeMu      sync.Mutex
 	cmd          *exec.Cmd
 	stdin        io.WriteCloser
 	done         chan struct{}
@@ -366,8 +365,8 @@ func (r *Runtime) Connected() bool {
 
 // Respond sends one JSON line to the child, or reports that it has exited.
 func (r *Runtime) Respond(response map[string]any) error {
-	r.writeMu.Lock()
-	defer r.writeMu.Unlock()
+	// StdinPipe is an *os.File. A single Write serializes each complete
+	// JSON line with other writers on that file, including the stop request.
 	r.mu.Lock()
 	stdin, running := r.stdin, r.runningLocked()
 	r.mu.Unlock()
@@ -382,55 +381,52 @@ func (r *Runtime) Respond(response map[string]any) error {
 	return err
 }
 
-func (r *Runtime) closeStdin() {
-	r.writeMu.Lock()
-	defer r.writeMu.Unlock()
+// Stop budgets protocol I/O, signal escalation and reaping together. Only
+// the first caller takes the pipe. All callers wait on the same child's done.
+func (r *Runtime) Stop(timeout time.Duration) (bool, error) {
+	start := time.Now()
+	deadline := start.Add(timeout)
 	r.mu.Lock()
-	stdin := r.stdin
+	if !r.runningLocked() {
+		r.mu.Unlock()
+		return true, nil
+	}
+	proc, done, stdin := r.cmd.Process, r.done, r.stdin
 	r.stdin = nil
 	r.mu.Unlock()
-	if stdin != nil {
-		_ = stdin.Close()
-	}
-}
 
-// Stop asks the child to exit and reports whether it did within timeout.
-func (r *Runtime) Stop(timeout time.Duration) (bool, error) {
-	r.mu.Lock()
-	cmd, done, running := r.cmd, r.done, r.runningLocked()
-	r.mu.Unlock()
-	if !running {
-		return true, nil
-	}
-	if timeout < 0 {
-		timeout = 0
-	}
-	respondErr := r.Respond(map[string]any{"operation": "stop"})
-	r.closeStdin()
-	if respondErr != nil {
-		if errors.Is(respondErr, ErrNotRunning) || !r.Running() {
-			return true, nil
-		}
-		if !supportsGracefulSignal || cmd == nil || cmd.Process == nil {
-			return false, respondErr
-		}
-		if sigErr := terminateProcess(cmd.Process); sigErr != nil {
-			if !r.Running() {
-				return true, nil
+	var writeFailed chan error
+	if stdin != nil {
+		writeFailed = make(chan error, 1)
+		go func() {
+			_, err := stdin.Write([]byte("{\"operation\":\"stop\"}\n"))
+			_ = stdin.Close()
+			if err != nil {
+				writeFailed <- err
 			}
-			return false, errors.Join(respondErr, sigErr)
-		}
-		return waitDone(done, timeout), nil
+		}()
 	}
-	if !supportsGracefulSignal || cmd == nil || cmd.Process == nil || timeout == 0 {
-		return waitDone(done, timeout), nil
+	grace := deadline
+	if supportsGracefulSignal {
+		grace = start.Add(min(timeout/2, 2*time.Second))
 	}
-	grace := min(timeout/2, 2*time.Second)
-	if waitDone(done, grace) {
+	timer := time.NewTimer(time.Until(grace))
+	defer timer.Stop()
+	var writeErr error
+	select {
+	case <-done:
 		return true, nil
+	case writeErr = <-writeFailed:
+	case <-timer.C:
 	}
-	_ = terminateProcess(cmd.Process)
-	return waitDone(done, timeout-grace), nil
+	if supportsGracefulSignal && timeout > 0 {
+		if err := terminateProcess(proc); err != nil && !waitDone(done, 0) {
+			return false, errors.Join(writeErr, err)
+		}
+	} else if writeErr != nil && !waitDone(done, 0) {
+		return false, writeErr
+	}
+	return waitDone(done, time.Until(deadline)), nil
 }
 
 func (r *Runtime) Kill() error {
@@ -439,17 +435,17 @@ func (r *Runtime) Kill() error {
 		r.mu.Unlock()
 		return nil
 	}
-	proc := r.cmd.Process
-	done := r.done
+	proc, done := r.cmd.Process, r.done
 	r.mu.Unlock()
-	r.closeStdin()
-	if err := killProcess(proc); err != nil {
-		if !r.Running() {
-			return nil
-		}
+
+	// Never wait on the control pipe before signalling. The child exiting
+	// unblocks outstanding writes and cmd.Wait closes its own StdinPipe.
+	if err := killProcess(proc); err != nil && !waitDone(done, 0) {
 		return err
 	}
-	waitDone(done, 3*time.Second)
+	if !waitDone(done, 3*time.Second) {
+		return fmt.Errorf("等待核心进程 %d 退出超时", proc.Pid)
+	}
 	return nil
 }
 
