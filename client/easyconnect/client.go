@@ -91,10 +91,15 @@ type Client struct {
 }
 
 func NewClient(options Options) *Client {
-	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
+	return NewClientContext(context.Background(), options)
+}
+
+// NewClientContext also cancels in-progress setup and challenges on shutdown.
+func NewClientContext(ctx context.Context, options Options) *Client {
+	lifecycleCtx, lifecycleCancel := context.WithCancel(ctx)
 	challengeHandler := options.ChallengeHandler
 	if challengeHandler == nil {
-		challengeHandler = authchallenge.DefaultHandler()
+		challengeHandler = authchallenge.DefaultHandlerContext(lifecycleCtx)
 	}
 	c := &Client{
 		server:            options.Server,

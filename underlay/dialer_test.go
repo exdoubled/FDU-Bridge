@@ -202,6 +202,49 @@ func TestDialContextDoesNotReplaceManualInterface(t *testing.T) {
 	}
 }
 
+func TestDialContextDoesNotRefreshInterfaceWhenCanceled(t *testing.T) {
+	originalFind := findDefaultInterface
+	originalDial := dialOnInterface
+	t.Cleanup(func() {
+		findDefaultInterface = originalFind
+		dialOnInterface = originalDial
+	})
+
+	var findCalls atomic.Int32
+	findDefaultInterface = func() string {
+		findCalls.Add(1)
+		return "new-interface"
+	}
+
+	preCanceled, cancelPre := context.WithCancel(context.Background())
+	cancelPre()
+	var dialCalls atomic.Int32
+	dialOnInterface = func(_ context.Context, _, _, _, _ string) (net.Conn, error) {
+		dialCalls.Add(1)
+		return nil, errors.New("should not dial when already canceled")
+	}
+	dialer := &Dialer{autoDetect: true}
+	if _, err := dialer.DialContext(preCanceled, "tcp", "example.com:443"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled DialContext error = %v, want context.Canceled", err)
+	}
+	if findCalls.Load() != 0 || dialCalls.Load() != 0 {
+		t.Fatalf("pre-canceled dial invoked find=%d dial=%d, want 0", findCalls.Load(), dialCalls.Load())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	dialOnInterface = func(_ context.Context, _, _, _, _ string) (net.Conn, error) {
+		cancel()
+		return nil, context.Canceled
+	}
+	dialer = &Dialer{interfaceName: "en0", autoDetect: true}
+	if _, err := dialer.DialContext(ctx, "tcp", "example.com:443"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled DialContext error = %v, want context.Canceled", err)
+	}
+	if findCalls.Load() != 0 {
+		t.Fatalf("canceled dial triggered refreshInterface %d times, want 0", findCalls.Load())
+	}
+}
+
 func TestNormalizeLocalDNSServer(t *testing.T) {
 	tests := []struct {
 		input   string

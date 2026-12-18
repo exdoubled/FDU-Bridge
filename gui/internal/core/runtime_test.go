@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +26,7 @@ func fakeCore(marker string) {
 	emit := func(v any) { b, _ := json.Marshal(v); fmt.Println("@@FDU_GUI@@" + string(b)) }
 	fmt.Println("password=private-pass started " + strings.Join(os.Args[1:], " "))
 	fmt.Println("fresh-login=" + os.Getenv("FDU_CONNECT_GUI_RELOGIN"))
+	fmt.Println("gui-pid=" + os.Getenv("FDU_CONNECT_GUI_PID"))
 	fmt.Fprintln(os.Stderr, "stderr line")
 	in := bufio.NewScanner(os.Stdin)
 	if os.Getenv("FDU_FAKE_CORE_CHALLENGE") == "1" {
@@ -37,8 +39,17 @@ func fakeCore(marker string) {
 			os.Exit(4)
 		}
 	}
+	if os.Getenv("FDU_FAKE_CORE_IGNORE_TERM") == "1" {
+		ignoreTerminateSignal()
+	}
 	emit(map[string]any{"kind": "state", "state": "connected"})
 	fmt.Println("@@FDU_GUI@@{broken")
+	if os.Getenv("FDU_FAKE_CORE_IGNORE_STOP") == "1" {
+		for in.Scan() {
+		}
+		time.Sleep(30 * time.Second)
+		os.Exit(6)
+	}
 	for in.Scan() {
 		var request map[string]any
 		if json.Unmarshal(in.Bytes(), &request) == nil && request["operation"] == "stop" {
@@ -242,5 +253,25 @@ func TestSecretsComeFromSensitiveKeysLongestFirst(t *testing.T) {
 	got := secretsOf(map[string]any{"password": "ab", "totp_secret": "abcd", "username": "visible", "sid": ""})
 	if len(got) != 2 || got[0] != "abcd" {
 		t.Fatalf("secrets %v", got)
+	}
+}
+
+func TestChildReceivesCurrentGUIPID(t *testing.T) {
+	t.Setenv("FDU_CONNECT_GUI_PID", "999999")
+	r, rec, config := newRuntime(t, false)
+	if err := r.Start(config, nil, "auth-info"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Kill() })
+	waitFor(t, rec.connected, "connected state")
+	if stopped, err := r.Stop(10 * time.Second); err != nil || !stopped {
+		t.Fatalf("stop: stopped=%v err=%v", stopped, err)
+	}
+	rec.mu.Lock()
+	logs := "\n" + strings.Join(rec.logs, "\n") + "\n"
+	rec.mu.Unlock()
+	want := "\ngui-pid=" + strconv.Itoa(os.Getpid()) + "\n"
+	if !strings.Contains(logs, want) {
+		t.Fatalf("child did not receive current GUI PID %q:\n%s", want, logs)
 	}
 }

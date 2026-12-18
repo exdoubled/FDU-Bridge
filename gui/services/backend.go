@@ -406,16 +406,26 @@ func (b *Backend) publish() {
 
 var errEditingLocked = errors.New("请先断开本程序启动的 FDU")
 
-// Shutdown follows the same detach-before-stop order as the power switch.
+// Shutdown follows the same detach-before-stop order as the power switch,
+// and ensures any child core started by this GUI never survives exit.
 func (b *Backend) Shutdown() {
 	if b.updater != nil {
 		b.updater.stop()
 	}
 	defer b.conn.Close()
-	if stopped, err := b.Disconnect(); err != nil {
+	stopped, err := b.Disconnect()
+	if err != nil {
 		b.appendLog("退出时清理失败：" + err.Error())
-	} else if !stopped {
-		_ = b.forceStop()
+	}
+	if !stopped || b.runtime.Running() {
+		if forceErr := b.forceStop(); forceErr != nil {
+			b.appendLog("退出时强制停止失败：" + forceErr.Error())
+		}
+	}
+	if b.runtime.Running() {
+		if killErr := b.runtime.Kill(); killErr != nil {
+			b.appendLog("退出时强制终止核心失败：" + killErr.Error())
+		}
 	}
 }
 
