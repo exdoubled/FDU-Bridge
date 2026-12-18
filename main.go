@@ -42,11 +42,26 @@ var conf configs.Config
 
 func main() {
 	guiStop := authchallenge.GUIStop()
+	if guiStop != nil && runtime.GOOS != "windows" {
+		// Let a disconnected stdout return EPIPE so shutdown hooks can run.
+		signal.Ignore(syscall.SIGPIPE)
+	}
 	if exitCode := initialize(os.Args[1:]); exitCode >= 0 {
 		os.Exit(exitCode)
 	}
 
-	log.Init()
+	lifecycleCtx, stopShutdown := startShutdownContext(context.Background(), guiStop)
+	defer stopShutdown()
+	if guiStop != nil {
+		// A hook or network teardown can ignore cancellation. Allow the
+		// normal 10s cleanup budget plus slack, without relying on any pipe.
+		disarm := context.AfterFunc(lifecycleCtx, func() {
+			time.Sleep(12 * time.Second)
+			os.Exit(1)
+		})
+		defer disarm()
+	}
+	log.SetOutput(authchallenge.BindGUIOutput(lifecycleCtx))
 
 	log.Println("Start ZJU Connect " + zjuConnectVersionString())
 	if conf.DebugDump {
@@ -59,14 +74,12 @@ func main() {
 		os.Exit(1)
 	}
 	if conf.Routing.Enabled {
-		if err := runSelective(conf); err != nil {
+		if err := runSelective(lifecycleCtx, conf); err != nil {
 			log.Printf("FDU routing stopped: %v", err)
 			os.Exit(1)
 		}
 		return
 	}
-	lifecycleCtx, stopShutdown := startShutdownContext(context.Background(), guiStop)
-	defer stopShutdown()
 	runTerminalHooks := func() {
 		log.Println("Shutdown ZJU-Connect ......")
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -125,7 +138,7 @@ func main() {
 			}
 		}
 
-		vpnClient = easyconnectclient.NewClient(easyconnectclient.Options{
+		vpnClient = easyconnectclient.NewClientContext(lifecycleCtx, easyconnectclient.Options{
 			Server: net.JoinHostPort(conf.ServerAddress, strconv.Itoa(conf.ServerPort)),
 			Auth: easyconnectclient.AuthOptions{
 				Username:      conf.Username,
@@ -151,6 +164,10 @@ func main() {
 			_ = underlayDialer.Close()
 			if tlsKeyLogWriter != nil {
 				_ = tlsKeyLogWriter.Close()
+			}
+			if lifecycleCtx.Err() != nil {
+				runTerminalHooks()
+				return
 			}
 			log.Fatalf("VPN client setup error: %s", err)
 		}

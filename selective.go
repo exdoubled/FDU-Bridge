@@ -29,7 +29,7 @@ import (
 	"github.com/mythologyli/zju-connect/underlay"
 )
 
-func runSelective(c configs.Config) error {
+func runSelective(shutdownCtx context.Context, c configs.Config) error {
 	if err := routing.Validate(c); err != nil {
 		return err
 	}
@@ -48,8 +48,6 @@ func runSelective(c configs.Config) error {
 	}
 	defer u.Close()
 	router.SetControl(u.DialContext, []string{net.JoinHostPort(c.ServerAddress, strconv.Itoa(c.ServerPort)), net.JoinHostPort(c.LoginDomain, "443")}, []string{c.SocksBind, c.HTTPBind})
-	shutdownCtx, stopShutdown := startShutdownContext(context.Background(), authchallenge.GUIStop())
-	defer stopShutdown()
 	ctx, cancel := context.WithCancel(shutdownCtx)
 	defer cancel()
 	if ctx.Err() != nil {
