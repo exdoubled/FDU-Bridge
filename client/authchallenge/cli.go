@@ -22,6 +22,7 @@ type CLIOptions struct {
 }
 
 type CLIHandler struct {
+	ctx            context.Context
 	input          *bufio.Reader
 	output         io.Writer
 	captchaTimeout time.Duration
@@ -29,6 +30,10 @@ type CLIHandler struct {
 }
 
 func NewCLIHandler(options CLIOptions) *CLIHandler {
+	return newCLIHandler(context.Background(), options)
+}
+
+func newCLIHandler(ctx context.Context, options CLIOptions) *CLIHandler {
 	input := options.Input
 	if input == nil {
 		input = os.Stdin
@@ -42,6 +47,7 @@ func NewCLIHandler(options CLIOptions) *CLIHandler {
 		timeout = defaultCaptchaTimeout
 	}
 	return &CLIHandler{
+		ctx:            ctx,
 		input:          bufio.NewReader(input),
 		output:         output,
 		captchaTimeout: timeout,
@@ -98,7 +104,7 @@ func (h *CLIHandler) HandleClickCaptcha(challenge ClickCaptchaChallenge) (ClickC
 	defer h.mu.Unlock()
 
 	if challenge.OutputPath == "" {
-		return serveCaptchaInBrowser(challenge.Image, h.captchaTimeout, h.output)
+		return serveCaptchaInBrowser(h.ctx, challenge.Image, h.captchaTimeout, h.output)
 	}
 	if err := os.WriteFile(challenge.OutputPath, challenge.Image, 0644); err != nil {
 		return ClickCaptchaResponse{}, fmt.Errorf("write captcha image: %w", err)
@@ -114,7 +120,7 @@ func (h *CLIHandler) HandleExternalLogin(challenge ExternalLoginChallenge) (Exte
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if challenge.Kind == ExternalLoginOAuth2 && challenge.CallbackURL != "" {
-		interruptCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		interruptCtx, stop := signal.NotifyContext(h.ctx, os.Interrupt)
 		defer stop()
 		ctx, cancel := context.WithTimeout(interruptCtx, 5*time.Minute)
 		callback, err := captureBrowserLogin(ctx, challenge.LoginURL, challenge.CallbackURL, challenge.DialContext, h.output)
@@ -144,13 +150,29 @@ func (h *CLIHandler) HandleExternalLogin(challenge ExternalLoginChallenge) (Exte
 }
 
 func (h *CLIHandler) readLine(message string) (string, error) {
+	if err := h.ctx.Err(); err != nil {
+		return "", err
+	}
 	if message != "" {
 		_, _ = fmt.Fprint(h.output, message)
 		if !strings.HasSuffix(message, " ") {
 			_, _ = fmt.Fprint(h.output, " ")
 		}
 	}
-	line, err := h.input.ReadString('\n')
+	// A terminal read may not support deadlines. On shutdown let the caller
+	// finish cleanup without closing the process's stdin or waiting for input.
+	var line string
+	var err error
+	done := make(chan struct{})
+	go func() {
+		line, err = h.input.ReadString('\n')
+		close(done)
+	}()
+	select {
+	case <-h.ctx.Done():
+		return "", h.ctx.Err()
+	case <-done:
+	}
 	if err != nil && !(err == io.EOF && len(line) > 0) {
 		return "", err
 	}

@@ -97,13 +97,12 @@ func DefaultHandler() Handler {
 	return DefaultHandlerContext(context.Background())
 }
 
-// DefaultHandlerContext lets a managed session cancel pending GUI challenges
-// and its browser when replacing the session without stopping the whole core.
+// DefaultHandlerContext lets a session cancel pending prompts and browser login.
 func DefaultHandlerContext(ctx context.Context) Handler {
 	if h := guiSession(); h != nil {
 		return &guiContextHandler{guiHandler: h, ctx: ctx}
 	}
-	return NewCLIHandler(CLIOptions{})
+	return newCLIHandler(ctx, CLIOptions{})
 }
 
 // GUIRelogin is separate from challenge responses. Repeated pending commands
