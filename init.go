@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -536,7 +537,7 @@ func validateConnectConfig(cfg configs.Config) error {
 	return nil
 }
 
-func initialize(args []string) int {
+func initialize(ctx context.Context, args []string) int {
 	options, flags, err := loadStartupOptions(args, os.Environ)
 	if err != nil {
 		if errors.Is(err, pflag.ErrHelp) {
@@ -558,7 +559,7 @@ func initialize(args []string) int {
 			return 1
 		}
 		log.SetOutput(io.Discard)
-		info, err := atrust.GetAuthInfoList(conf.ServerAddress, conf.ServerPort, conf.BindInterface, conf.AutoDetectInterface, conf.LocalDNSServer, conf.DebugTLSLogFile)
+		info, err := atrust.GetAuthInfoListContext(ctx, conf.ServerAddress, conf.ServerPort, conf.BindInterface, conf.AutoDetectInterface, conf.LocalDNSServer, conf.DebugTLSLogFile)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "Get auth info list error:", err)
 			return 1
@@ -586,7 +587,7 @@ func initialize(args []string) int {
 			log.Printf("Read client data file error: %s", err)
 			return 1
 		}
-		if err := atrust.SetTrusted(conf.ServerAddress, conf.ServerPort, clientData, options.TrustDevice, conf.BindInterface, conf.AutoDetectInterface, conf.LocalDNSServer, conf.DebugTLSLogFile); err != nil {
+		if err := atrust.SetTrustedContext(ctx, conf.ServerAddress, conf.ServerPort, clientData, options.TrustDevice, conf.BindInterface, conf.AutoDetectInterface, conf.LocalDNSServer, conf.DebugTLSLogFile); err != nil {
 			fmt.Fprintln(os.Stderr, "Trust/Untrust device error:", err)
 			return 1
 		}

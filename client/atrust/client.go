@@ -239,6 +239,10 @@ func randHex(n int) string {
 }
 
 func GetAuthInfoList(serverAddress string, serverPort int, bindInterface string, autoDetectInterface bool, localDNSServer, debugTLSLogFile string) (authInfo []auth.AuthInfo, err error) {
+	return GetAuthInfoListContext(context.Background(), serverAddress, serverPort, bindInterface, autoDetectInterface, localDNSServer, debugTLSLogFile)
+}
+
+func GetAuthInfoListContext(ctx context.Context, serverAddress string, serverPort int, bindInterface string, autoDetectInterface bool, localDNSServer, debugTLSLogFile string) (authInfo []auth.AuthInfo, err error) {
 	var serverHost string
 	if serverPort == 443 {
 		serverHost = serverAddress
@@ -261,7 +265,8 @@ func GetAuthInfoList(serverAddress string, serverPort int, bindInterface string,
 			}
 		}
 	}()
-	sess := auth.NewSession(serverHost, tlsKeyLogWriter, dialer.DialContext)
+	sess := auth.NewSessionContext(ctx, serverHost, tlsKeyLogWriter, dialer.DialContext)
+	defer sess.Close()
 	return sess.GetAuthInfoList()
 }
 
@@ -280,6 +285,10 @@ func (c *Client) NewL3Conn() (io.ReadWriteCloser, error) {
 }
 
 func SetTrusted(serverAddress string, serverPort int, authData []byte, trusted bool, bindInterface string, autoDetectInterface bool, localDNSServer, debugTLSLogFile string) (err error) {
+	return SetTrustedContext(context.Background(), serverAddress, serverPort, authData, trusted, bindInterface, autoDetectInterface, localDNSServer, debugTLSLogFile)
+}
+
+func SetTrustedContext(ctx context.Context, serverAddress string, serverPort int, authData []byte, trusted bool, bindInterface string, autoDetectInterface bool, localDNSServer, debugTLSLogFile string) (err error) {
 	var clientAuthData auth.ClientAuthData
 	if authData != nil {
 		err := json.Unmarshal(authData, &clientAuthData)
@@ -316,7 +325,8 @@ func SetTrusted(serverAddress string, serverPort int, authData []byte, trusted b
 			}
 		}
 	}()
-	sess := auth.NewSession(serverHost, tlsKeyLogWriter, dialer.DialContext)
+	sess := auth.NewSessionContext(ctx, serverHost, tlsKeyLogWriter, dialer.DialContext)
+	defer sess.Close()
 
 	if _, err := sess.Login(nil, auth.LoginOptions{
 		DeviceID: clientAuthData.DeviceID,

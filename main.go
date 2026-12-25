@@ -46,10 +46,7 @@ func main() {
 		// Let a disconnected stdout return EPIPE so shutdown hooks can run.
 		signal.Ignore(syscall.SIGPIPE)
 	}
-	if exitCode := initialize(os.Args[1:]); exitCode >= 0 {
-		os.Exit(exitCode)
-	}
-
+	// initialize also runs GUI tools that can block on a network request.
 	lifecycleCtx, stopShutdown := startShutdownContext(context.Background(), guiStop)
 	defer stopShutdown()
 	if guiStop != nil {
@@ -60,6 +57,9 @@ func main() {
 			os.Exit(1)
 		})
 		defer disarm()
+	}
+	if exitCode := initialize(lifecycleCtx, os.Args[1:]); exitCode >= 0 {
+		os.Exit(exitCode)
 	}
 	log.SetOutput(authchallenge.BindGUIOutput(lifecycleCtx))
 
