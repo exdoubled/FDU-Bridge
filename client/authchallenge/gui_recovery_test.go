@@ -104,6 +104,38 @@ func (w guiTestWriter) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
+type guiErrorWriter struct{ err error }
+
+func (w guiErrorWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+func TestGUIEmitBrokenPipeTriggersStop(t *testing.T) {
+	input, writer := io.Pipe()
+	defer input.Close()
+	defer writer.Close()
+
+	h := newGUIHandler(input, guiErrorWriter{err: errors.New("temporary write error")})
+	if err := h.emit(map[string]any{"kind": "state", "state": "connected"}); err == nil {
+		t.Fatal("expected write error")
+	}
+	select {
+	case <-h.stop:
+		t.Fatal("non-pipe write error unexpectedly closed GUI stop channel")
+	default:
+	}
+
+	h.output = guiErrorWriter{err: io.ErrClosedPipe}
+	if err := h.emit(map[string]any{"kind": "state", "state": "connected"}); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("emit error = %v, want io.ErrClosedPipe", err)
+	}
+	select {
+	case <-h.stop:
+	case <-time.After(time.Second):
+		t.Fatal("broken pipe write did not close GUI stop channel")
+	}
+}
+
 func awaitGUI[T any](t *testing.T, ch <-chan T) T {
 	t.Helper()
 	select {

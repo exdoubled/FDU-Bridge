@@ -30,11 +30,18 @@ type guiHandler struct {
 	responses  chan guiResponse
 	relogin    chan struct{}
 	stop       chan struct{}
+	stopOnce   sync.Once
 	requestMu  sync.Mutex
 	writeMu    sync.Mutex
 	sequence   int
 	responseMu sync.Mutex
 	pending    int
+}
+
+func (h *guiHandler) triggerStop() {
+	h.stopOnce.Do(func() {
+		close(h.stop)
+	})
 }
 
 var guiOnce sync.Once
@@ -43,7 +50,7 @@ var defaultGUI *guiHandler
 func newGUIHandler(input io.Reader, output io.Writer) *guiHandler {
 	h := &guiHandler{output: output, responses: make(chan guiResponse, 1), relogin: make(chan struct{}, 1), stop: make(chan struct{})}
 	go func() {
-		defer close(h.stop)
+		defer h.triggerStop()
 		scanner := bufio.NewScanner(input)
 		scanner.Buffer(make([]byte, 4096), 1024*1024)
 		for scanner.Scan() {
@@ -78,7 +85,10 @@ func guiSession() *guiHandler {
 	if os.Getenv("FDU_CONNECT_GUI") != "1" {
 		return nil
 	}
-	guiOnce.Do(func() { defaultGUI = newGUIHandler(os.Stdin, os.Stdout) })
+	guiOnce.Do(func() {
+		defaultGUI = newGUIHandler(os.Stdin, os.Stdout)
+		startParentExitWatch(os.Getenv("FDU_CONNECT_GUI_PID"), defaultGUI.stop, defaultGUI.triggerStop)
+	})
 	return defaultGUI
 }
 
@@ -87,13 +97,12 @@ func DefaultHandler() Handler {
 	return DefaultHandlerContext(context.Background())
 }
 
-// DefaultHandlerContext lets a managed session cancel pending GUI challenges
-// and its browser when replacing the session without stopping the whole core.
+// DefaultHandlerContext lets a session cancel pending prompts and browser login.
 func DefaultHandlerContext(ctx context.Context) Handler {
 	if h := guiSession(); h != nil {
 		return &guiContextHandler{guiHandler: h, ctx: ctx}
 	}
-	return NewCLIHandler(CLIOptions{})
+	return newCLIHandler(ctx, CLIOptions{})
 }
 
 // GUIRelogin is separate from challenge responses. Repeated pending commands
@@ -128,6 +137,9 @@ func (h *guiHandler) emit(event map[string]any) error {
 		return err
 	}
 	_, err = h.output.Write(append(append([]byte(guiPrefix), b...), '\n'))
+	if isBrokenPipeError(err) {
+		h.triggerStop()
+	}
 	return err
 }
 func (h *guiHandler) ask(kind string, event map[string]any) (guiResponse, error) {

@@ -516,9 +516,16 @@ func (b *Backend) disconnect(force bool) (bool, error) {
 		cancel()
 	}
 	if starting {
+		if force && b.runtime.Running() {
+			_ = b.runtime.Kill()
+		}
+		wait := 15 * time.Second
+		if force {
+			wait = 3 * time.Second
+		}
 		select {
 		case <-done:
-		case <-time.After(15 * time.Second):
+		case <-time.After(wait):
 			return false, errors.New("正在取消接入操作，请稍后再停用")
 		}
 	}

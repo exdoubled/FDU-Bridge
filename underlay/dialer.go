@@ -116,6 +116,9 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.
 	if d == nil {
 		return (&net.Dialer{}).DialContext(ctx, network, address)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	interfaceName := d.ensureInterface(address)
 	d.mu.RLock()
 	autoDetect := d.autoDetect
@@ -131,6 +134,9 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.
 	conn, err := d.dialHost(ctx, network, address, interfaceName)
 	if err == nil {
 		return d.wrapCapture(conn), nil
+	}
+	if ctx.Err() != nil {
+		return nil, err
 	}
 
 	refreshedInterface := d.refreshInterface()

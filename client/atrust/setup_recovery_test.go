@@ -3,6 +3,7 @@ package atrust
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -188,6 +189,64 @@ func TestTransportReadinessReplaysAnEarlierLoss(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("readiness did not publish current transport state")
+	}
+}
+
+func TestGetIPCancelsBlockedRead(t *testing.T) {
+	certServer := httptest.NewTLSServer(http.NewServeMux())
+	defer certServer.Close()
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", certServer.TLS.Clone())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	receivedAuth := make(chan struct{})
+	releaseServer := make(chan struct{})
+	defer close(releaseServer)
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 256)
+		if _, readErr := conn.Read(buf); readErr == nil {
+			close(receivedAuth)
+		}
+		<-releaseServer
+	}()
+
+	vpn := NewClient(ClientOptions{
+		Session:        SessionOptions{SID: "test-sid"},
+		UnderlayDialer: setupTestDialer{ln.Addr().String()},
+	})
+	defer vpn.Close()
+	vpn.MajorNodeGroup = "main"
+	vpn.BestNodes = map[string]string{"main": ln.Addr().String()}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- vpn.getIP(ctx)
+	}()
+
+	select {
+	case <-receivedAuth:
+	case <-time.After(2 * time.Second):
+		t.Fatal("getIP did not send auth request to TLS listener")
+	}
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("getIP error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("getIP did not abort blocked read when context was canceled")
 	}
 }
 

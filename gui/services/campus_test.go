@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +18,15 @@ import (
 	"github.com/mythologyli/zju-connect/gui/internal/rules"
 	"github.com/mythologyli/zju-connect/gui/internal/settings"
 )
+
+func TestMain(m *testing.M) {
+	if os.Getenv("FDU_SERVICES_FAKE_CORE") == "1" {
+		fmt.Println(`@@FDU_GUI@@{"kind":"state","state":"connected"}`)
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
 
 type forbiddenAPI struct{ t *testing.T }
 
@@ -245,5 +257,147 @@ func TestEditingResourcesBeforeFirstEnableKeepsDefaults(t *testing.T) {
 	saved, err := s.Save(document, view.Snapshot.Hash)
 	if err != nil || len(saved.Snapshot.Document.Domains) != 2 || len(saved.Snapshot.Document.IPCIDRs) != 1 {
 		t.Fatalf("first save lost defaults: %+v, %v", saved, err)
+	}
+}
+
+func startFakeCoreForShutdownTest(t *testing.T, b *Backend, dir string) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(dir, "fixture.toml")
+	if err := os.WriteFile(cfg, []byte("protocol='atrust'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	connected := make(chan struct{})
+	var once sync.Once
+	origOnState := b.runtime.OnState
+	b.runtime.OnState = func(state string) {
+		if origOnState != nil {
+			origOnState(state)
+		}
+		if state == "connected" {
+			once.Do(func() { close(connected) })
+		}
+	}
+	b.runtime.Core = exe
+	b.runtime.Env = []string{"FDU_SERVICES_FAKE_CORE=1"}
+	b.runtime.FindCores = func(uint32) []uint32 { return nil }
+	if err := b.runtime.Start(cfg, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.runtime.Kill() })
+	select {
+	case <-connected:
+	case <-time.After(10 * time.Second):
+		t.Fatal("fake core did not reach connected state")
+	}
+}
+
+func TestShutdownBypassesBlockedRelogin(t *testing.T) {
+	dir := t.TempDir()
+	b, err := NewBackend(dir, filepath.Join(dir, "gui.exe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.saved = map[string]any{"protocol": "atrust", "routing": map[string]any{"enabled": true}}
+	startFakeCoreForShutdownTest(t, b, dir)
+	s := NewCoreService(b)
+	// The fake core never reads stdin. Fill the pipe before sending relogin.
+	written := make(chan error, 1)
+	go func() { written <- s.Respond(map[string]any{"code": strings.Repeat("a", 512*1024)}) }()
+	select {
+	case err := <-written:
+		t.Fatalf("expected blocked write, got %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	relogin := make(chan error, 1)
+	go func() { relogin <- s.Relogin() }()
+	select {
+	case err := <-relogin:
+		t.Fatalf("expected blocked relogin, got %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	stopped := make(chan struct{})
+	go func() { b.Shutdown(); close(stopped) }()
+	select {
+	case <-stopped:
+		if b.runtime.Running() {
+			t.Fatal("core survived shutdown")
+		}
+	case <-time.After(17 * time.Second):
+		t.Fatal("shutdown blocked behind relogin")
+	}
+}
+
+func TestShutdownForceStopsRunningCoreWhenClashDetachFails(t *testing.T) {
+	dir := t.TempDir()
+	b, err := NewBackend(dir, filepath.Join(dir, "gui.exe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.conn.Close)
+	provider := filepath.Join(dir, "campus.yaml")
+	contents := []byte("payload: ['DOMAIN,campus.invalid']\n")
+	if err := os.WriteFile(provider, contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "profiles.yaml"), []byte("current: sub\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := clash.CampusAttachment{Root: dir, ProfileUID: "sub", ProviderPath: provider, ProviderHash: fsx.Hash(contents), Active: true}
+	if err := b.rememberCampus(a); err != nil {
+		t.Fatal(err)
+	}
+	b.conn.API = &unavailableClashAPI{failure: errors.New("Clash configuration conflict")}
+	b.campusOwned = true
+	done := make(chan struct{})
+	close(done)
+	b.startDone = done
+	startFakeCoreForShutdownTest(t, b, dir)
+
+	b.Shutdown()
+
+	if b.runtime.Running() {
+		t.Fatal("Shutdown left child core running after Clash detach error")
+	}
+	reopened, err := NewBackend(dir, filepath.Join(dir, "gui.exe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.campus == nil || !reopened.campus.Active || reopened.Status().State != "paused" {
+		t.Fatal("Shutdown lost pending Clash recovery journal")
+	}
+}
+
+func TestShutdownKillsCoreEvenWhenRecoveryJournalFails(t *testing.T) {
+	dir := t.TempDir()
+	b, err := NewBackend(dir, filepath.Join(dir, "gui.exe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.conn.Close)
+	// Make campus-session.json an unwritable non-empty directory so both
+	// Disconnect() and forceStop() fail before reaching runtime.Kill().
+	journalDir := filepath.Join(dir, "campus-session.json")
+	if err := os.MkdirAll(journalDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(journalDir, "blocker"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.conn.API = &unavailableClashAPI{failure: errors.New("Clash configuration conflict")}
+	b.campus = &clash.CampusAttachment{Root: dir, ProviderPath: filepath.Join(dir, "provider.yaml"), Active: true}
+	b.campusOwned = true
+	done := make(chan struct{})
+	close(done)
+	b.startDone = done
+	startFakeCoreForShutdownTest(t, b, dir)
+
+	b.Shutdown()
+
+	if b.runtime.Running() {
+		t.Fatal("Shutdown left child core running when forceStop journal write failed")
 	}
 }

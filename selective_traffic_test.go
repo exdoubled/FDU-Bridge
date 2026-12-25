@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mythologyli/zju-connect/client/authchallenge"
 	"github.com/mythologyli/zju-connect/configs"
 	"github.com/mythologyli/zju-connect/routing"
 )
@@ -31,6 +32,7 @@ func TestSelectiveTrafficLifecycle(t *testing.T) {
 			return local, nil
 		})
 		ctx, cancel := context.WithCancel(context.Background())
+		authchallenge.BindGUIOutput(ctx)
 		stop := startSelectiveTraffic(ctx, r)
 		time.Sleep(1100 * time.Millisecond)
 		conn, err := r.Dial(ctx, "tcp", "api.openai.com:443")

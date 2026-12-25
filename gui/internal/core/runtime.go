@@ -43,7 +43,6 @@ type Runtime struct {
 	OnChallenge func(challenge map[string]any)
 
 	mu           sync.Mutex
-	writeMu      sync.Mutex
 	cmd          *exec.Cmd
 	stdin        io.WriteCloser
 	done         chan struct{}
@@ -212,6 +211,7 @@ func (r *Runtime) start(config string, values map[string]any, action string, fre
 		stderr.Close()
 		r.mu.Lock()
 		r.connected = false
+		r.stdin = nil
 		close(done)
 		r.mu.Unlock()
 		if action == "" {
@@ -258,11 +258,17 @@ func (r *Runtime) launch(config string, values map[string]any, action string, fr
 	hideConsole(cmd)
 	for _, entry := range os.Environ() {
 		upper := strings.ToUpper(entry)
-		if !strings.HasPrefix(upper, "ZJU_CONNECT_") && !strings.HasPrefix(upper, "FDU_CONNECT_GUI=") && !strings.HasPrefix(upper, "FDU_CONNECT_GUI_RELOGIN=") {
+		if !strings.HasPrefix(upper, "ZJU_CONNECT_") &&
+			!strings.HasPrefix(upper, "FDU_CONNECT_GUI=") &&
+			!strings.HasPrefix(upper, "FDU_CONNECT_GUI_PID=") &&
+			!strings.HasPrefix(upper, "FDU_CONNECT_GUI_RELOGIN=") {
 			cmd.Env = append(cmd.Env, entry)
 		}
 	}
-	cmd.Env = append(append(cmd.Env, "FDU_CONNECT_GUI=1"), r.Env...)
+	cmd.Env = append(append(cmd.Env,
+		"FDU_CONNECT_GUI=1",
+		fmt.Sprintf("FDU_CONNECT_GUI_PID=%d", os.Getpid()),
+	), r.Env...)
 	if fresh {
 		cmd.Env = append(cmd.Env, "FDU_CONNECT_GUI_RELOGIN=1")
 	}
@@ -359,51 +365,118 @@ func (r *Runtime) Connected() bool {
 
 // Respond sends one JSON line to the child, or reports that it has exited.
 func (r *Runtime) Respond(response map[string]any) error {
-	r.writeMu.Lock()
-	defer r.writeMu.Unlock()
-	r.mu.Lock()
-	stdin, running := r.stdin, r.runningLocked()
-	r.mu.Unlock()
-	if !running {
-		return ErrNotRunning
-	}
-	b, err := json.Marshal(response)
-	if err != nil {
-		return err
-	}
-	_, err = stdin.Write(append(b, '\n'))
-	return err
+	return r.PrepareResponse(response)()
 }
 
-// Stop asks the child to exit and reports whether it did within timeout.
-func (r *Runtime) Stop(timeout time.Duration) (bool, error) {
+// PrepareResponse binds a write to this child so callers can release their
+// locks before blocking on the pipe, even if another child starts meanwhile.
+func (r *Runtime) PrepareResponse(response map[string]any) func() error {
 	r.mu.Lock()
-	done, running := r.done, r.runningLocked()
+	stdin := r.stdin
 	r.mu.Unlock()
-	if !running {
+	return func() error {
+		if stdin == nil {
+			return ErrNotRunning
+		}
+		b, err := json.Marshal(response)
+		if err != nil {
+			return err
+		}
+		_, err = stdin.Write(append(b, '\n'))
+		return err
+	}
+}
+
+// Stop budgets protocol I/O, signal escalation and reaping together. Only
+// the first caller takes the pipe. All callers wait on the same child's done.
+func (r *Runtime) Stop(timeout time.Duration) (bool, error) {
+	start := time.Now()
+	deadline := start.Add(timeout)
+	r.mu.Lock()
+	if !r.runningLocked() {
+		r.mu.Unlock()
 		return true, nil
 	}
-	if err := r.Respond(map[string]any{"operation": "stop"}); err != nil {
-		if errors.Is(err, ErrNotRunning) || !r.Running() {
-			return true, nil
-		}
-		return false, err
+	proc, done, stdin := r.cmd.Process, r.done, r.stdin
+	r.stdin = nil
+	r.mu.Unlock()
+
+	if stdin == nil {
+		// A second caller must not cut short the first caller's grace period.
+		return waitDone(done, time.Until(deadline)), nil
 	}
+	written := make(chan error, 1)
+	go func() {
+		_, err := stdin.Write([]byte("{\"operation\":\"stop\"}\n"))
+		_ = stdin.Close()
+		written <- err
+	}()
+	writeDeadline := deadline
+	if supportsGracefulSignal {
+		writeDeadline = start.Add(min(timeout/2, 2*time.Second))
+	}
+	var writeErr error
 	select {
 	case <-done:
 		return true, nil
-	case <-time.After(timeout):
-		return false, nil
+	case writeErr = <-written:
+		// After a successful stop request the core restores default SIGTERM
+		// handling. Allow cleanup until the final second of the caller's budget.
+		if writeErr == nil && supportsGracefulSignal && waitDone(done, time.Until(deadline)-min(timeout/2, time.Second)) {
+			return true, nil
+		}
+	case <-time.After(time.Until(writeDeadline)):
 	}
+	if supportsGracefulSignal && timeout > 0 {
+		if err := terminateProcess(proc); err != nil && !waitDone(done, 0) {
+			return false, errors.Join(writeErr, err)
+		}
+	} else if writeErr != nil && !waitDone(done, 0) {
+		return false, writeErr
+	}
+	return waitDone(done, time.Until(deadline)), nil
 }
 
 func (r *Runtime) Kill() error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if !r.runningLocked() {
+		r.mu.Unlock()
 		return nil
 	}
-	return r.cmd.Process.Kill()
+	proc, done := r.cmd.Process, r.done
+	r.mu.Unlock()
+
+	// Never wait on the control pipe before signalling. The child exiting
+	// unblocks outstanding writes and cmd.Wait closes its own StdinPipe.
+	if err := killProcess(proc); err != nil && !waitDone(done, 0) {
+		return err
+	}
+	if !waitDone(done, 3*time.Second) {
+		return fmt.Errorf("等待核心进程 %d 退出超时", proc.Pid)
+	}
+	return nil
+}
+
+func waitDone(done <-chan struct{}, timeout time.Duration) bool {
+	if done == nil {
+		return true
+	}
+	if timeout <= 0 {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // Wait blocks until the current child exits.

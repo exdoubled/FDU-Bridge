@@ -71,7 +71,9 @@ func (c *Client) loginAuthAndPsw(graphCodeFile string) error {
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		debug.PrintStack()
+		if c.lifecycleCtx.Err() == nil {
+			debug.PrintStack()
+		}
 		return err
 	}
 

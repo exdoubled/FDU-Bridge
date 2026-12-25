@@ -299,7 +299,7 @@ applyLang();
 // serveCaptchaInBrowser starts a temporary HTTP server to display the captcha
 // image in the user's browser and waits for the user to click on character
 // positions and submit the coordinates.
-func serveCaptchaInBrowser(imgData []byte, timeout time.Duration, output io.Writer) (ClickCaptchaResponse, error) {
+func serveCaptchaInBrowser(ctx context.Context, imgData []byte, timeout time.Duration, output io.Writer) (ClickCaptchaResponse, error) {
 	resultCh := make(chan ClickCaptchaResponse, 1)
 
 	mux := http.NewServeMux()
@@ -355,6 +355,9 @@ func serveCaptchaInBrowser(imgData []byte, timeout time.Duration, output io.Writ
 	openBrowser(addr, output)
 
 	select {
+	case <-ctx.Done():
+		srv.Close()
+		return ClickCaptchaResponse{}, ctx.Err()
 	case response := <-resultCh:
 		srv.Shutdown(context.Background())
 		return response, nil

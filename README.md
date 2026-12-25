@@ -31,7 +31,7 @@
 | 系统 | 下载 | 打开方式 |
 | --- | --- | --- |
 | Windows | `*-Windows-x64-setup.exe` | 运行安装向导，之后打开 **FDU Connect** |
-| macOS | `*-macOS-universal.zip` | 解压后打开 `FDU Connect.app`；首次需在 Finder 中右键选择「打开」 |
+| macOS | `*-macOS-universal.zip` | 解压后先用 Finder 将 `FDU Connect.app` 移到「应用程序」，首次可右键选择「打开」。更新或移动前请先完全退出应用 |
 | Linux | `*-linux-amd64.tar.gz` | 解压后运行 `fdu-connect-gui`，需要 GTK 4 和 WebKitGTK 6.0 |
 
 Windows 安装包已内置 WebView2，无需另外下载。`*-Windows-x64.zip` 是应用内更新用的精简包，首次安装请用 `setup.exe`。

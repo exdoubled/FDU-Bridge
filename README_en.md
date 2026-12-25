@@ -33,7 +33,7 @@ Download the build for your system from [Releases](https://github.com/exdoubled/
 | System | Download | How to open |
 | --- | --- | --- |
 | Windows | `*-Windows-x64-setup.exe` | Run the installer, then open **FDU Connect** |
-| macOS | `*-macOS-universal.zip` | Unzip and open `FDU Connect.app`; the first time, right-click it in Finder and choose Open |
+| macOS | `*-macOS-universal.zip` | Unzip, then use Finder to move `FDU Connect.app` to Applications. For the first launch, right-click it and choose Open. Quit the app fully before moving or replacing it. |
 | Linux | `*-linux-amd64.tar.gz` | Extract and run `fdu-connect-gui`; requires GTK 4 and WebKitGTK 6.0 |
 
 The Windows installer bundles WebView2, so nothing else needs downloading. `*-Windows-x64.zip` is the lightweight package used for in-app updates; use `setup.exe` for the first install.
