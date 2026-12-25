@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -282,7 +283,8 @@ func startFakeCoreForShutdownTest(t *testing.T, b *Backend, dir string) {
 	}
 	b.runtime.Core = exe
 	b.runtime.Env = []string{"FDU_SERVICES_FAKE_CORE=1"}
-	if err := b.runtime.Start(cfg, nil, "auth-info"); err != nil {
+	b.runtime.FindCores = func(uint32) []uint32 { return nil }
+	if err := b.runtime.Start(cfg, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = b.runtime.Kill() })
@@ -290,6 +292,42 @@ func startFakeCoreForShutdownTest(t *testing.T, b *Backend, dir string) {
 	case <-connected:
 	case <-time.After(10 * time.Second):
 		t.Fatal("fake core did not reach connected state")
+	}
+}
+
+func TestShutdownBypassesBlockedRelogin(t *testing.T) {
+	dir := t.TempDir()
+	b, err := NewBackend(dir, filepath.Join(dir, "gui.exe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.saved = map[string]any{"protocol": "atrust", "routing": map[string]any{"enabled": true}}
+	startFakeCoreForShutdownTest(t, b, dir)
+	s := NewCoreService(b)
+	// The fake core never reads stdin. Fill the pipe before sending relogin.
+	written := make(chan error, 1)
+	go func() { written <- s.Respond(map[string]any{"code": strings.Repeat("a", 512*1024)}) }()
+	select {
+	case err := <-written:
+		t.Fatalf("expected blocked write, got %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	relogin := make(chan error, 1)
+	go func() { relogin <- s.Relogin() }()
+	select {
+	case err := <-relogin:
+		t.Fatalf("expected blocked relogin, got %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	stopped := make(chan struct{})
+	go func() { b.Shutdown(); close(stopped) }()
+	select {
+	case <-stopped:
+		if b.runtime.Running() {
+			t.Fatal("core survived shutdown")
+		}
+	case <-time.After(17 * time.Second):
+		t.Fatal("shutdown blocked behind relogin")
 	}
 }
 

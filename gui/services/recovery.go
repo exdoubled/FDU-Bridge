@@ -40,9 +40,9 @@ func (s *CoreService) Relogin() error {
 		return errors.New("其他 FDU 正在运行，本窗口不会接管或关闭它")
 	}
 	if b.runtime.Running() && selective {
-		err := b.runtime.Respond(map[string]any{"operation": "relogin"})
+		send := b.runtime.PrepareResponse(map[string]any{"operation": "relogin"})
 		b.clashBusy.Unlock()
-		return err
+		return send()
 	}
 	b.clashBusy.Unlock()
 	if stopped, err := b.Disconnect(); err != nil {

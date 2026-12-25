@@ -365,20 +365,26 @@ func (r *Runtime) Connected() bool {
 
 // Respond sends one JSON line to the child, or reports that it has exited.
 func (r *Runtime) Respond(response map[string]any) error {
-	// StdinPipe is an *os.File. A single Write serializes each complete
-	// JSON line with other writers on that file, including the stop request.
+	return r.PrepareResponse(response)()
+}
+
+// PrepareResponse binds a write to this child so callers can release their
+// locks before blocking on the pipe, even if another child starts meanwhile.
+func (r *Runtime) PrepareResponse(response map[string]any) func() error {
 	r.mu.Lock()
-	stdin, running := r.stdin, r.runningLocked()
+	stdin := r.stdin
 	r.mu.Unlock()
-	if !running || stdin == nil {
-		return ErrNotRunning
-	}
-	b, err := json.Marshal(response)
-	if err != nil {
+	return func() error {
+		if stdin == nil {
+			return ErrNotRunning
+		}
+		b, err := json.Marshal(response)
+		if err != nil {
+			return err
+		}
+		_, err = stdin.Write(append(b, '\n'))
 		return err
 	}
-	_, err = stdin.Write(append(b, '\n'))
-	return err
 }
 
 // Stop budgets protocol I/O, signal escalation and reaping together. Only
@@ -395,29 +401,31 @@ func (r *Runtime) Stop(timeout time.Duration) (bool, error) {
 	r.stdin = nil
 	r.mu.Unlock()
 
-	var writeFailed chan error
-	if stdin != nil {
-		writeFailed = make(chan error, 1)
-		go func() {
-			_, err := stdin.Write([]byte("{\"operation\":\"stop\"}\n"))
-			_ = stdin.Close()
-			if err != nil {
-				writeFailed <- err
-			}
-		}()
+	if stdin == nil {
+		// A second caller must not cut short the first caller's grace period.
+		return waitDone(done, time.Until(deadline)), nil
 	}
-	grace := deadline
+	written := make(chan error, 1)
+	go func() {
+		_, err := stdin.Write([]byte("{\"operation\":\"stop\"}\n"))
+		_ = stdin.Close()
+		written <- err
+	}()
+	writeDeadline := deadline
 	if supportsGracefulSignal {
-		grace = start.Add(min(timeout/2, 2*time.Second))
+		writeDeadline = start.Add(min(timeout/2, 2*time.Second))
 	}
-	timer := time.NewTimer(time.Until(grace))
-	defer timer.Stop()
 	var writeErr error
 	select {
 	case <-done:
 		return true, nil
-	case writeErr = <-writeFailed:
-	case <-timer.C:
+	case writeErr = <-written:
+		// After a successful stop request the core restores default SIGTERM
+		// handling. Allow cleanup until the final second of the caller's budget.
+		if writeErr == nil && supportsGracefulSignal && waitDone(done, time.Until(deadline)-min(timeout/2, time.Second)) {
+			return true, nil
+		}
+	case <-time.After(time.Until(writeDeadline)):
 	}
 	if supportsGracefulSignal && timeout > 0 {
 		if err := terminateProcess(proc); err != nil && !waitDone(done, 0) {

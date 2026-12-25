@@ -53,6 +53,9 @@ func fakeCore(marker string) {
 	for in.Scan() {
 		var request map[string]any
 		if json.Unmarshal(in.Bytes(), &request) == nil && request["operation"] == "stop" {
+			if os.Getenv("FDU_FAKE_CORE_SLOW_STOP") == "1" {
+				time.Sleep(3 * time.Second)
+			}
 			_ = os.WriteFile(marker, []byte("stopped"), 0o600)
 			os.Exit(0)
 		}

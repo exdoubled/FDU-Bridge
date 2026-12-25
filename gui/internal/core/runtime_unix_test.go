@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -15,6 +16,35 @@ import (
 func ignoreTerminateSignal() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM)
+}
+
+func TestStopAllowsSlowCleanupAfterProtocolStop(t *testing.T) {
+	r, rec, config := newRuntime(t, false)
+	r.Env = append(r.Env, "FDU_FAKE_CORE_SLOW_STOP=1")
+	if err := r.Start(config, nil, "auth-info"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Kill() })
+	waitFor(t, rec.connected, "connected state")
+	started := make(chan struct{}, 1)
+	r.mu.Lock()
+	r.stdin = &observedWrite{r.stdin, started}
+	r.mu.Unlock()
+	result := make(chan bool, 1)
+	go func() {
+		stopped, err := r.Stop(12 * time.Second)
+		result <- stopped && err == nil
+	}()
+	waitFor(t, started, "stop request")
+	if stopped, err := r.Stop(100 * time.Millisecond); stopped || err != nil {
+		t.Fatalf("concurrent stop: stopped=%v err=%v", stopped, err)
+	}
+	if !<-result {
+		t.Fatal("first stop failed")
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(config), "stopped.marker")); err != nil {
+		t.Fatalf("cleanup interrupted: %v", r.cmd.ProcessState)
+	}
 }
 
 func TestStopEscalatesToSIGTERMWhenChildIgnoresProtocol(t *testing.T) {
